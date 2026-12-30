@@ -1,0 +1,231 @@
+/*
+ * ============================================================================
+ *  例程 12：闭环位置控制（电流环 foc_current 实验）
+ *  硬件：MKS ESP32 FOC Mega —— 仅 M0 通道
+ *  库  ：SimpleFOC 2.4.0（2026-12 实测）
+ * ----------------------------------------------------------------------------
+ *  用途：
+ *    电流环 + 位置环：角度 P → 速度 PI → 电流 q/d（与例程 5 的电压力矩互为对照）。
+ *    板上 INA240 实测为双极性输出（REF 中点约 1.68V），但非同步采样噪声 ±2~3A，
+ *    因此本例适合验证链路和低电流空载运行，不适合精密双向电流控制。
+ *
+ *  接线：
+ *    电机三相 → J2；AS5600 → J1；主电源 12~24V → U1
+ *
+ *  串口指令（115200）：
+ *    A3.14    转到 180°（弧度）
+ *    AM       进入电机参数调试树（输入 ? 看全部可调项）
+ *
+ *  串口输出：每 20 次循环一行：目标, 速度, 角度, Iq
+ *    注意 SimpleFOC 监视列固定顺序：target, voltage_q, voltage_d, current_q,
+ *    current_d, velocity, angle —— 速度在角度之前，解析时别对错位！
+ *
+ *  来源与修改（原厂 CN 组无此例程；本例程为 EN 组例程 12 的中文镜像，
+ *  相对原厂 EN 例程 12 的改动详见 Test Code EN\修改说明.md）：
+ *    1. **补上 board_check()**（原版只声明了欠压常量，从没做判断）
+ *    2. **补上 motor.monitor()**（原版 monitor_downsample = 0 = 关闭，且从不调用）
+ *    3. monitor_downsample 0 → 20，监视变量增加 Iq
+ *    4. 变量名 motor1 等 → 去掉后缀（本板单路）
+ *    5. 文件头 "MKS ESP32 FOC PLUS" → Mega；启动语改中文
+ *    6. 绑定 current_sense 与 driver，执行相序/方向对齐
+ *    7. 删除 setup() 里重复的 _delay(1000)（原版连写两次，白等 2 秒）
+ *    8. 补充 current_limit / voltage_limit / ADC 量程（双极性 ±3.2A）的关系说明
+ *    9. board_init() 改为非阻塞；board_check() 200ms 复查 + 调制比跟随
+ *    10. SimpleFOC 2.4.0 适配：initFOC() 前 motor.enable()；Commander 改逐条
+ *        注册（A 指令 + command.motor 透传）；loop 中 enable() 须守卫
+ *        （enable 会复位全部 PID 积分器）
+ *
+ *  ⚠ 警告：
+ *    · 位置环 P_angle.P = 20 偏大，出现抖动先降到 10
+ *    · 电流采样实测双极性（REF 中点 1.68V），量程约 ±3.2A；非同步采样噪声 ±2~3A
+ *    · foc_current 在本板噪声下易失控（自转/力矩无效，装机实测详见
+ *      Test Code CN\修改说明.md）；若出现请改用电压力矩 TorqueControlType::voltage
+ *    · 第一次跑用限流电源，current_limit 先设 0.5A
+ * ============================================================================
+ */
+
+#include <SimpleFOC.h>
+
+/* ==================== 板级公共层（MKS ESP32 FOC Mega） ==================== */
+#define M_EN_PIN      12     // GPIO12 → M_EN → BL9342 的 EN 脚，控制 10V 栅极驱动电源
+#define VIN_ADC_PIN   13     // GPIO13 → VIN_MEA
+#define VIN_RATIO     8.5f   // 分压比
+#define UVLO_V        11.1f  // 欠压门限 [V]
+#define POLE_PAIRS    7      // ★极对数
+#define VIN_FALLBACK  12.0f
+#define SHUNT_OHM     0.01f  // R17/R19 = 10mΩ
+#define AMP_GAIN      50.0f  // INA240A2 增益 50 V/V
+
+bool     flag_under_voltage = false;
+float    vin_now            = 0.0f;
+uint32_t prev_millis        = 0;
+bool     current_ok         = false;
+bool     foc_ready          = false;
+
+float get_vin_Volt() {
+  return analogReadMilliVolts(VIN_ADC_PIN) * VIN_RATIO / 1000.0f;
+}
+
+bool board_init() {
+  Serial.begin(115200);
+  _delay(300);
+
+  pinMode(M_EN_PIN, OUTPUT);
+  digitalWrite(M_EN_PIN, LOW);
+
+  pinMode(32, INPUT_PULLUP);
+  pinMode(33, INPUT_PULLUP);
+  pinMode(25, INPUT_PULLUP);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(VIN_ADC_PIN, ADC_11db);
+
+  vin_now = get_vin_Volt();
+  Serial.printf("[BOOT] 母线电压 %.2f V\n", vin_now);
+
+  if (vin_now <= 1.0f) {
+    Serial.println("[WARN] 未检测到主电源（可能只有 USB 供电）；接好 12~24V 后请复位");
+    return false;
+  }
+  if (vin_now < UVLO_V) {
+    Serial.printf("[WARN] 母线欠压（< %.1fV），电机保持禁用\n", UVLO_V);
+    return false;
+  }
+  Serial.println("[BOOT] 母线正常");
+  return true;
+}
+
+extern BLDCDriver3PWM driver;   // 前置声明：下面 board_check() 要用
+
+bool board_check() {
+  uint32_t now = millis();
+  if (now - prev_millis < 200) return !flag_under_voltage;
+  prev_millis = now;
+
+  vin_now = get_vin_Volt();
+
+  if (vin_now > 1.0f && fabs(vin_now - driver.voltage_power_supply) > 0.3f) {
+    driver.voltage_power_supply = vin_now;
+  }
+
+  flag_under_voltage = (vin_now < UVLO_V);
+  return !flag_under_voltage;
+}
+/* ==========================================================================*/
+
+BLDCMotor      motor  = BLDCMotor(POLE_PAIRS);
+BLDCDriver3PWM driver = BLDCDriver3PWM(32, 33, 25, M_EN_PIN);
+
+MagneticSensorI2C sensor = MagneticSensorI2C(AS5600_I2C);
+TwoWire I2Cone = TwoWire(0);
+
+class BalancedInlineCurrentSense : public InlineCurrentSense {
+ public:
+  BalancedInlineCurrentSense(float shunt, float gain, int pinA, int pinB)
+      : InlineCurrentSense(shunt, gain, pinA, pinB) {}
+
+  PhaseCurrent_s getPhaseCurrents() override {
+    PhaseCurrent_s currents = InlineCurrentSense::getPhaseCurrents();
+    currents.c = -currents.a - currents.b;
+    return currents;
+  }
+};
+
+BalancedInlineCurrentSense current_sense(SHUNT_OHM, AMP_GAIN, 39, 36);
+
+Commander command = Commander(Serial);
+void doMotor(char* cmd) { command.motor(&motor, cmd); }
+
+void setup() {
+  bool ok = board_init();
+
+  I2Cone.begin(19, 18, 400000UL);
+  sensor.init(&I2Cone);
+  motor.linkSensor(&sensor);
+
+  driver.voltage_power_supply = ok ? get_vin_Volt() : VIN_FALLBACK;
+  driver.init();
+  motor.linkDriver(&driver);
+
+  /* ---- 电流采样 ---- */
+  current_sense.linkDriver(&driver);
+  current_ok = current_sense.init();
+  current_sense.gain_a *= 1;    // 若力矩方向相反，两行都改成 *= -1
+  current_sense.gain_b *= 1;
+
+  motor.linkCurrentSense(&current_sense);
+
+  /* ---- 控制环 ---- */
+  motor.torque_controller = TorqueControlType::foc_current;
+  motor.controller        = MotionControlType::angle;
+
+  motor.voltage_sensor_align = 6;
+
+  /* 电流环（内环） */
+  motor.PID_current_q.P = 1;
+  motor.PID_current_q.I = 500;
+  motor.PID_current_d.P = 1;
+  motor.PID_current_d.I = 500;
+  motor.LPF_current_q.Tf = 0.002;
+  motor.LPF_current_d.Tf = 0.002;
+
+  /* 速度环（中环） */
+  motor.PID_velocity.P = 0.021;
+  motor.PID_velocity.I = 0.12;
+  motor.PID_velocity.D = 0;
+
+  /* 位置环（外环） */
+  motor.P_angle.P = 20;
+  motor.P_angle.output_ramp = 1000;   // 限制速度指令变化率，抑制过冲
+
+  /* 限幅 */
+  motor.current_limit  = 0.5;   // [A]
+  motor.voltage_limit  = 6;     // [V] (was 0.5 - clamped the align voltage, see 2026-12-30 notes)
+  motor.velocity_limit = 20;    // [rad/s]
+
+  motor.useMonitoring(Serial);
+  motor.monitor_downsample = 20;   // 每 20 次循环一行（0 = 关闭！）
+  motor.monitor_variables  = _MON_TARGET | _MON_VEL | _MON_ANGLE | _MON_CURR_Q;
+
+  motor.init();
+  motor.disable();                 // BLDCMotor::init() 会拉高 M_EN，先恢复安全态
+
+  if (ok && current_ok) {
+    motor.enable();  // SimpleFOC 2.4.0: alignSensor() does not enable the driver; the 10V rail must be on before initFOC
+    foc_ready = motor.initFOC();
+    motor.disable();
+    if (!foc_ready) {
+      Serial.println("[ERROR] 编码器或电流相序校准失败，电机保持禁用");
+    }
+  } else {
+    if (!ok) Serial.println("[WARN] 母线不足，未执行 initFOC()；接好主电源后请复位");
+    if (!current_ok) Serial.println("[ERROR] 电流采样初始化失败，电机保持禁用");
+  }
+
+  motor.target = 0.0;
+
+  command.add('A', doMotor, (char*)"电机 M0");
+
+  Serial.println("电机就绪（单路 M0，电流闭环位置控制）");
+  Serial.println("发送 A<数值> 设置目标角度 [rad]；输入 AM 进入参数调试树");
+  _delay(1000);
+}
+
+void loop() {
+  if (!board_check()) {
+    motor.disable();
+    command.run();
+    return;
+  }
+  if (!foc_ready) {
+    motor.disable();
+    command.run();
+    return;
+  }
+  if (motor.enabled == 0) motor.enable();
+
+  motor.loopFOC();
+  motor.move();
+  motor.monitor();
+  command.run();
+}
