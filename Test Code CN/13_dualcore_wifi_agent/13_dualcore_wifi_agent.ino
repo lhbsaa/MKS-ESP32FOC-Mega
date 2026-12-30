@@ -19,10 +19,16 @@
  *    且同样把 WiFi/BT 协议栈（核0）与 FOC（核1）彻底隔离。
  *
  *  【WiFi 连接】
- *    1. 修改下方 WIFI_SSID / WIFI_PASS 后烧录，上电自动连路由器
- *    2. 连不上时自动回落 SoftAP "MKS-FOC-Mega"（无密码），
+ *    1. 凭据放本地 wifi_secrets.h（#define WIFI_SSID / WIFI_PASS；gitignore 排除，
+ *       绝不提交）。没有该文件时用占位符编译，连接失败自动回落 SoftAP。
+ *    2. 连不上路由器时自动回落 SoftAP "MKS-FOC-Mega"（无密码），
  *       agent 直接连该热点后访问 192.168.4.1:3333
- *    3. 串口会打印实际 IP
+ *    3. 串口会打印实际 IP；运行期掉线每 15s 自动重连
+ *
+ *  【浏览器控制台】Edge/Chrome 打开 http://<板子IP>:3333/
+ *    - 首行识别 HTTP：GET / 返回内嵌控制页（读数/速度跟踪曲线/使能/急停/模式/PID/限幅/命令记录）
+ *    - GET /state 返回状态 JSON；GET /cmd?name=..&k=v.. 执行命令（通用查询串→JSON）
+ *    - 应答后立即关闭连接，不占 agent 槽位；60s 无命令的僵尸连接自动驱逐
  *
  *  【Agent 命令协议】（TCP:3333，每行一条 JSON，响应为一行 JSON）
  *    {"cmd":"ping"}                          → {"ok":true,"pong":<ms>}
@@ -32,8 +38,10 @@
  *    {"cmd":"set_mode","mode":"velocity"}    → velocity|angle|torque
  *    {"cmd":"pid","p":0.05,"i":0.4,"d":0}    → {"ok":true}
  *    {"cmd":"limit","voltage":6,"current":0.5,"velocity":40} → {"ok":true}
+ *    state 字段：target/vel/angle/vq/enabled/mode/p/i/d/vlim/velmax/
+ *               status/vin_boot/uptime/foc_ready/core_foc
  *    遥测流（每 100ms 一行，自动推送）：
- *    {"type":"tele","t":ms,"target":..,"vel":..,"angle":..,"vq":..,"status":".."}
+ *    {"type":"tele","t":ms,"target":..,"vel":..,"angle":..,"vq":..,"en":true,"status":".."}
  *    status ∈ ready|disabled|uvlo
  *    注：JSON 解析为轻量字符串匹配，仅支持本协议字段，不做完整 JSON 校验
  *
@@ -199,36 +207,284 @@ bool jsonNum(const char* line, const char* key, float* out) {
 // ===== 命令处理（通信任务上下文，核0）=====================================
 // 实时层只读 motor 内部 float，本层只写——32 位 float 在 ESP32 上原子，无需锁
 
-// ---- 构造状态 JSON（TCP 协议与 HTTP 共用）----
-void buildStateJson(char* buf, size_t n) {
-  snprintf(buf, n,
-           "{\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,\"vq\":%.3f,"
-           "\"status\":\"%s\",\"vin_boot\":%.2f,\"uptime\":%lu,\"foc_ready\":%s,\"core_foc\":%d}",
-           motor.target, motor.shaft_velocity, motor.shaft_angle, motor.voltage.q,
-           run_status == 1 ? "ready" : (run_status == 2 ? "uvlo" : "disabled"),
-           vin_boot, (unsigned long)(millis() / 1000), foc_ready ? "true" : "false", FOC_CORE);
+// ---- 状态字符串助手（TCP 协议与 HTTP 共用）----
+const char* runStatusStr() {
+  return run_status == 1 ? "ready" : (run_status == 2 ? "uvlo" : "disabled");
+}
+const char* modeStr() {
+  switch (motor.controller) {
+    case MotionControlType::velocity: return "velocity";
+    case MotionControlType::angle:    return "angle";
+    case MotionControlType::torque:   return "torque";
+    default:                          return "other";
+  }
 }
 
-// ---- 浏览器控制页（HTTP GET / 返回；按钮走 /cmd?name=..&value=..）----
-// 结构：状态自动刷新(500ms fetch /state) + 使能/禁用/急停按钮 + 目标值输入 + 模式选择
-const char CONTROL_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html><head><meta charset="utf-8"><title>MKS FOC Mega</title>
-<style>body{font-family:system-ui;max-width:560px;margin:24px auto;padding:0 12px}h2{margin:.2em 0}
-button{font-size:16px;padding:8px 14px;margin:4px;border-radius:6px;border:1px solid #999;cursor:pointer}
-#st{font-size:15px;background:#f4f4f4;border-radius:6px;padding:8px;white-space:pre-wrap}
-input,select{font-size:15px;padding:6px;margin:2px}.warn{color:#a00;font-size:13px}</style></head><body>
-<h2>MKS ESP32 FOC Mega</h2><div id="st">connecting...</div>
-<p><button onclick="c('enable')">Enable</button><button onclick="c('disable')">Disable</button>
-<button onclick="c('set_target',{value:0})" style="background:#ffd">Stop(target 0)</button></p>
-<p>Target <input id="tv" value="2" size="6">
-Mode <select id="mv"><option>velocity</option><option>angle</option><option>torque</option></select>
-<button onclick="c('set_mode',{mode:document.getElementById('mv').value});c('set_target',{value:parseFloat(document.getElementById('tv').value)})">Apply</button></p>
-<p>P<input id="pp" value="0.05" size="5"> I<input id="pi" value="0.4" size="5"> D<input id="pd" value="0" size="4">
-<button onclick="c('pid',{p:parseFloat(pp.value),i:parseFloat(pi.value),d:parseFloat(pd.value)})">Set PID</button></p>
-<p class="warn">⚠ 无运行期欠压保护（ADC2 与 WiFi 互斥），请用限流电源。电流反馈伪影：Iq 读数不可信（见修改说明）。</p>
+// ---- 构造状态 JSON（TCP 协议与 HTTP 共用）----
+// 字段：目标/速度/角度/Vq、输出使能、模式、PID、限幅、状态、开机母线电压、运行秒数、校准标志、FOC 核
+void buildStateJson(char* buf, size_t n) {
+  snprintf(buf, n,
+           "{\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,\"vq\":%.3f,\"enabled\":%s,\"mode\":\"%s\","
+           "\"p\":%.4f,\"i\":%.4f,\"d\":%.4f,\"vlim\":%.2f,\"velmax\":%.1f,"
+           "\"status\":\"%s\",\"vin_boot\":%.2f,\"uptime\":%lu,\"foc_ready\":%s,\"core_foc\":%d}",
+           motor.target, motor.shaft_velocity, motor.shaft_angle, motor.voltage.q,
+           motor.enabled ? "true" : "false", modeStr(),
+           motor.PID_velocity.P, motor.PID_velocity.I, motor.PID_velocity.D,
+           motor.voltage_limit, motor.velocity_limit,
+           runStatusStr(), vin_boot, (unsigned long)(millis() / 1000),
+           foc_ready ? "true" : "false", FOC_CORE);
+}
+
+// ---- 查询串 → 内部 JSON 命令行（HTTP /cmd?name=xxx&k=v&... 通用转换）----
+// name= 字段作命令名，其余键值对原样进 JSON：纯数字（含小数/负号）按数字输出，否则按字符串。
+void queryToJson(const char* q, char* line, size_t n) {
+  char name[24] = {0};
+  char extra[192] = {0};
+  size_t el = 0;
+  const char* p = q;
+  while (p && *p) {
+    const char* amp = strchr(p, '&');
+    size_t len = amp ? (size_t)(amp - p) : strlen(p);
+    const char* eq = (const char*)memchr(p, '=', len);
+    if (eq) {
+      size_t kl = (size_t)(eq - p);
+      const char* val = eq + 1;
+      size_t vl = len - kl - 1;
+      char key[16]; if (kl >= sizeof(key)) kl = sizeof(key) - 1;
+      memcpy(key, p, kl); key[kl] = 0;
+      char vbuf[40]; if (vl >= sizeof(vbuf)) vl = sizeof(vbuf) - 1;
+      memcpy(vbuf, val, vl); vbuf[vl] = 0;
+      if (strcmp(key, "name") == 0) {
+        size_t nl = vl < sizeof(name) - 1 ? vl : sizeof(name) - 1;
+        memcpy(name, vbuf, nl); name[nl] = 0;
+      } else if (el < sizeof(extra) - 1) {
+        bool numeric = vl > 0;
+        for (size_t k = 0; k < vl; k++) {
+          char c = vbuf[k];
+          if (!((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+')) { numeric = false; break; }
+        }
+        int w = snprintf(extra + el, sizeof(extra) - el, ",\"%s\":%s%s%s",
+                         key, numeric ? "" : "\"", vbuf, numeric ? "" : "\"");
+        if (w > 0 && (size_t)w < sizeof(extra) - el) el += (size_t)w;
+      }
+    }
+    p = amp ? amp + 1 : NULL;
+  }
+  if (!name[0]) snprintf(name, sizeof(name), "ping");
+  snprintf(line, n, "{\"cmd\":\"%s\"%s}", name, extra);
+}
+
+// ---- 浏览器控制台（HTTP GET / 返回；所有操作走 /cmd?name=..&k=v）----
+// 结构：状态读数（速度/目标/角度/Vq）+ 速度跟踪曲线（canvas，最近 30s）+ 运行控制/运动/PID/限幅 + 命令记录
+// 全部内嵌（无外部字体/CDN），离线 SoftAP 环境同样可用；状态轮询 400ms（单客户端槽位即用即还）
+const char CONTROL_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MKS FOC Mega 控制台</title>
+<style>
+:root{--bg:#0d1113;--panel:#151b1e;--line:#273137;--txt:#e8eef2;--dim:#8896a0;--amber:#f5a524;--green:#3ddc97;--red:#ff5252}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.45 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+main{max-width:860px;margin:0 auto;padding:16px 12px 36px}
+header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+h1{font-size:17px;margin:0;font-weight:650;letter-spacing:.3px}
+h1 span{color:var(--dim);font-weight:400;font-size:12px;margin-left:6px}
+.pill{padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.pill.ready{background:var(--green);border-color:var(--green);color:#08200f}
+.pill.warn{background:var(--amber);border-color:var(--amber);color:#241503}
+.pill.bad{background:var(--red);border-color:var(--red);color:#fff}
+.pill.off{background:#5a6368;border-color:#5a6368;color:#fff}
+.spacer{flex:1}
+.up{color:var(--dim);font-size:12px;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.card h2{margin:0 0 6px;font-size:11px;font-weight:600;color:var(--dim);letter-spacing:.8px;text-transform:uppercase}
+.num{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-size:28px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1}
+.num small{font-size:12px;color:var(--dim);font-weight:400;margin-left:4px}
+.vel .num{color:var(--green)} .tgt .num{color:var(--amber)}
+.chart{margin-bottom:10px}
+.chart .head{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+.chart h2{margin:0}
+.legend{display:flex;gap:12px;font-size:12px;color:var(--dim)}
+.legend i{display:inline-block;width:14px;height:0;border-top:2px solid;vertical-align:middle;margin-right:4px}
+.legend .t i{border-color:var(--amber);border-top-style:dashed} .legend .v i{border-color:var(--green)}
+canvas{display:block;width:100%;height:150px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+label{font-size:12px;color:var(--dim)}
+input,select{background:#0c1012;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit;min-width:0}
+input[type=number]{width:86px;font-family:ui-monospace,Consolas,monospace}
+input:focus,select:focus{outline:2px solid var(--amber);outline-offset:1px}
+button{font:inherit;font-weight:600;padding:8px 14px;border-radius:7px;border:1px solid var(--line);background:#222b30;color:var(--txt);cursor:pointer}
+button:hover{filter:brightness(1.15)} button:active{transform:translateY(1px)}
+button.go{background:var(--green);border-color:var(--green);color:#08200f}
+button.estop{background:var(--red);border-color:var(--red);color:#fff;font-size:15px;padding:10px 18px}
+.warn{border-color:#5a3a12;background:#1d1608;color:#f0c674;font-size:12.5px;line-height:1.6}
+.log{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--dim);max-height:120px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+.log .ok{color:#9ad8b5} .log .err{color:#ff9b9b}
+</style></head><body><main>
+<header>
+  <h1>MKS ESP32 FOC Mega<span>双核控制台</span></h1>
+  <span id="pill" class="pill off">连接中…</span>
+  <span id="enpill" class="pill">输出 --</span>
+  <span class="spacer"></span>
+  <span id="up" class="up">已运行 --</span>
+</header>
+<section class="grid">
+  <div class="card vel"><h2>实际速度</h2><div class="num"><span id="v-vel">--</span><small>rad/s</small></div></div>
+  <div class="card tgt"><h2>目标</h2><div class="num"><span id="v-tgt">--</span><small id="u-tgt">rad/s</small></div></div>
+  <div class="card"><h2>角度</h2><div class="num"><span id="v-ang">--</span><small>rad</small></div></div>
+  <div class="card"><h2>Vq 电压</h2><div class="num"><span id="v-vq">--</span><small>V</small></div></div>
+</section>
+<section class="card chart">
+  <div class="head"><h2>速度跟踪 · 最近 30 秒</h2>
+    <div class="legend"><span class="t"><i></i>目标</span><span class="v"><i></i>实际</span></div></div>
+  <canvas id="cv"></canvas>
+</section>
+<section class="cols">
+  <div class="card">
+    <h2>运行控制</h2>
+    <div class="row">
+      <button class="go" onclick="cmd('enable')">使能输出</button>
+      <button onclick="cmd('set_target',{value:0})">停止（目标 0）</button>
+      <button class="estop" onclick="estop()">急停</button>
+    </div>
+    <div class="row"><span class="up">急停 = 目标归零并关闭驱动输出</span></div>
+  </div>
+  <div class="card">
+    <h2>运动</h2>
+    <div class="row">
+      <label>模式 <select id="mode" onchange="modeChanged()">
+        <option value="velocity">速度 rad/s</option><option value="angle">位置 rad</option><option value="torque">电压力矩 V</option>
+      </select></label>
+      <label>目标 <input id="target" type="number" step="any" value="2"></label>
+      <button class="go" onclick="applyMotion()">应用</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>速度环 PID</h2>
+    <div class="row">
+      <label>P <input id="kp" type="number" step="any"></label>
+      <label>I <input id="ki" type="number" step="any"></label>
+      <label>D <input id="kd" type="number" step="any"></label>
+      <button onclick="applyPid()">应用</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>限幅</h2>
+    <div class="row">
+      <label>电压 <input id="vlim" type="number" step="0.1" min="0" max="24"> V</label>
+      <label>速度上限 <input id="velmax" type="number" step="1" min="0"> rad/s</label>
+      <button onclick="applyLimit()">应用</button>
+    </div>
+  </div>
+</section>
+<section class="card warn" style="margin-top:10px">
+  ⚠ WiFi 开启后无运行期欠压保护（VIN 仅开机检测一次），请使用限流电源。本板 foc_current 不可用，力矩为电压力矩（voltage），Iq 读数不可信（见修改说明）。
+</section>
+<section class="card" style="margin-top:10px">
+  <h2>命令记录</h2><div id="log" class="log"></div>
+</section>
+</main>
 <script>
-function c(name,params){let u='/cmd?name='+name;for(const k in params)u+='&'+k+'='+params[k];fetch(u).then(r=>r.text()).then(t=>{document.getElementById('st').textContent='cmd: '+t;refresh()})}
-function refresh(){fetch('/state').then(r=>r.json()).then(j=>{document.getElementById('st').textContent=JSON.stringify(j.state)}).catch(()=>{})}
-setInterval(refresh,500);refresh();
+var $=function(id){return document.getElementById(id)};
+var MAXP=75, POLL=400, inflight=false, fails=0, prefilled=false, modeDirty=false, logs=[];
+var UNIT={velocity:'rad/s',angle:'rad',torque:'V'};
+var HT=[], HV=[];
+function num(v,d){return (typeof v==='number'&&isFinite(v))?v.toFixed(d):'--'}
+function esc(s){return String(s).replace(/[<>&]/g,function(c){return c==='<'?'&lt;':c==='>'?'&gt;':'&amp;'})}
+function log(msg,ok){
+  var t=new Date().toTimeString().slice(0,8);
+  logs.unshift('<span class="'+(ok?'ok':'err')+'">'+t+' '+esc(msg)+'</span>');
+  if(logs.length>8) logs.pop();
+  $('log').innerHTML=logs.join('\n');
+}
+function cmd(name,params){
+  var u='/cmd?name='+name;
+  for(var k in (params||{})) u+='&'+k+'='+params[k];
+  return fetch(u,{cache:'no-store'}).then(function(r){return r.text()}).then(function(t){
+    var ok=false; try{ok=!!JSON.parse(t).ok}catch(e){}
+    log(name+' → '+t,ok);
+  }).catch(function(){log(name+' → 请求失败',false)}).then(refresh);
+}
+function estop(){return cmd('set_target',{value:0}).then(function(){return cmd('disable')})}
+function modeChanged(){modeDirty=true;$('u-tgt').textContent=UNIT[$('mode').value]||''}
+function applyMotion(){
+  var mode=$('mode').value, v=parseFloat($('target').value);
+  if(!isFinite(v)){log('目标值无效',false);return}
+  modeDirty=false;
+  cmd('set_mode',{mode:mode}).then(function(){return cmd('set_target',{value:v})});
+}
+function applyPid(){
+  var p=parseFloat($('kp').value), i=parseFloat($('ki').value), d=parseFloat($('kd').value);
+  if(!(isFinite(p)&&isFinite(i)&&isFinite(d))){log('PID 值无效',false);return}
+  cmd('pid',{p:p,i:i,d:d});
+}
+function applyLimit(){
+  var v=parseFloat($('vlim').value), vm=parseFloat($('velmax').value);
+  if(!(isFinite(v)&&isFinite(vm))){log('限幅值无效',false);return}
+  cmd('limit',{voltage:v,velocity:vm});
+}
+function render(s){
+  var pill=$('pill'), m={ready:['就绪','ready'],disabled:['已禁用','warn'],uvlo:['欠压保护','bad']}[s.status]||[s.status||'?','off'];
+  pill.className='pill '+m[1]; pill.textContent=m[0];
+  var en=$('enpill'); en.className='pill '+(s.enabled?'ready':'warn'); en.textContent=s.enabled?'输出已使能':'输出已关闭';
+  $('up').textContent='已运行 '+s.uptime+' s';
+  $('v-vel').textContent=num(s.vel,2); $('v-tgt').textContent=num(s.target,2);
+  $('v-ang').textContent=num(s.angle,3); $('v-vq').textContent=num(s.vq,2);
+  if(!prefilled){
+    prefilled=true;
+    if(UNIT[s.mode]) $('mode').value=s.mode;
+    $('u-tgt').textContent=UNIT[$('mode').value]||'';
+    $('kp').value=num(s.p,4); $('ki').value=num(s.i,4); $('kd').value=num(s.d,4);
+    $('vlim').value=num(s.vlim,2); $('velmax').value=num(s.velmax,1);
+  } else if(!modeDirty && UNIT[s.mode]){
+    $('mode').value=s.mode; $('u-tgt').textContent=UNIT[s.mode];
+  }
+  HT.push(s.target); HV.push(s.vel);
+  if(HT.length>MAXP){HT.shift();HV.shift()}
+  draw();
+}
+function refresh(){
+  return fetch('/state',{cache:'no-store'}).then(function(r){
+    if(!r.ok) throw 0; return r.json();
+  }).then(function(j){
+    if(!j.ok||!j.state) throw 0;
+    fails=0; render(j.state);
+  }).catch(function(){
+    fails++;
+    if(fails>=2){var p=$('pill'); p.className='pill off'; p.textContent='离线（重试中）'}
+  });
+}
+function loop(){ if(inflight) return; inflight=true; refresh().then(function(){inflight=false; setTimeout(loop,POLL)}); }
+function draw(){
+  var cv=$('cv'); if(!cv) return;
+  var ctx=cv.getContext('2d'), dpr=window.devicePixelRatio||1;
+  var W=cv.clientWidth, H=cv.clientHeight; if(!W||!H) return;
+  if(cv.width!==Math.round(W*dpr)){cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr)}
+  ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,W,H);
+  var n=HT.length; if(n<2) return;
+  var lo=Infinity, hi=-Infinity, k;
+  for(k=0;k<n;k++){lo=Math.min(lo,HT[k],HV[k]); hi=Math.max(hi,HT[k],HV[k])}
+  if(hi-lo<1){var mid=(hi+lo)/2; lo=mid-1; hi=mid+1}
+  var pad=(hi-lo)*0.12; lo-=pad; hi+=pad;
+  var off=MAXP-n;
+  function X(k){return 6+(W-12)*(k+off)/(MAXP-1)}
+  function Y(v){return H-8-(H-16)*((v-lo)/(hi-lo))}
+  ctx.strokeStyle='#273137'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(0,H-8+.5); ctx.lineTo(W,H-8+.5); ctx.stroke();
+  if(lo<0&&hi>0){ctx.setLineDash([2,4]); ctx.beginPath(); ctx.moveTo(0,Y(0)+.5); ctx.lineTo(W,Y(0)+.5); ctx.stroke(); ctx.setLineDash([])}
+  ctx.fillStyle='#8896a0'; ctx.font='11px ui-monospace,Consolas,monospace';
+  ctx.fillText(hi.toFixed(1),6,12); ctx.fillText(lo.toFixed(1),6,H-12);
+  function trace(arr,color,dash){
+    ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash(dash);
+    ctx.beginPath();
+    for(var k=0;k<n;k++){var px=X(k), py=Y(arr[k]); if(k) ctx.lineTo(px,py); else ctx.moveTo(px,py)}
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  trace(HT,'#f5a524',[5,4]);
+  trace(HV,'#3ddc97',[]);
+}
+window.addEventListener('resize',draw);
+log('控制台已加载',true);
+loop();
 </script></body></html>)rawliteral";
 
 // ---- HTTP 应答：GET / 控制页；GET /state 状态；GET /cmd?name=..&value=.. 执行命令 ----
@@ -236,43 +492,20 @@ setInterval(refresh,500);refresh();
 void execCmd(const char* line, char* resp, size_t respLen);   // 前向声明：实现在下方
 
 void httpServe(const char* path, WiFiClient& cli) {
-  char body[320];
   if (strncmp(path, "/state", 6) == 0) {
-    char st[224]; buildStateJson(st, sizeof(st));
-    snprintf(body, sizeof(body), "{\"ok\":true,\"state\":%s}", st);
+    char st[384]; buildStateJson(st, sizeof(st));
+    char body[448]; snprintf(body, sizeof(body), "{\"ok\":true,\"state\":%s}", st);
     cli.printf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s",
                (int)strlen(body), body);
   } else if (strncmp(path, "/cmd", 4) == 0) {
-    // /cmd?name=set_target&value=2 —— 拼装为内部 JSON 行走统一分发
+    // /cmd?name=set_target&value=2 → 通用转换：name= 作命令名，其余键值对（数字/字符串）进 JSON
     const char* q = strchr(path, '?');
-    char line[128] = "{\"cmd\":\"";
-    if (q) {
-      strncat(line, q + 1, sizeof(line) - strlen(line) - 1);
-      // 把 "name=xxx&value=1.5" 重排为 "xxx","value":1.5 的近似形式：
-      // 简化实现：name= 后取到 & 为命令名，其余键值按 value 数字或字符串处理
-      char sub[96]; snprintf(sub, sizeof(sub), "%s", q + 1);
-      char name[24] = {0}; float num = 0; char sval[24] = {0};
-      char* p = strstr(sub, "name=");
-      if (p) { p += 5; char* e = strchr(p, '&'); size_t l = e ? (size_t)(e - p) : strlen(p); if (l >= sizeof(name)) l = sizeof(name) - 1; memcpy(name, p, l); }
-      char rest[80] = {0};
-      char* amp = strchr(sub, '&');
-      if (amp) snprintf(rest, sizeof(rest), "%s", amp + 1);
-      char* vp = strstr(rest, "value=");
-      char* pp2 = strstr(rest, "p=");
-      char* mp = strstr(rest, "mode=");
-      if (vp) { *vp = 0; num = atof(vp + 6); }
-      // 重组为 handleCmd 可解析的 JSON
-      if (strcmp(name, "set_target") == 0)      snprintf(line, sizeof(line), "{\"cmd\":\"set_target\",\"value\":%.4f}", num);
-      else if (strcmp(name, "set_mode") == 0)   { char md[16] = {0}; if (mp) { char* e = strchr(mp + 5, '&'); size_t l = e ? (size_t)(e - mp - 5) : strlen(mp + 5); if (l >= sizeof(md)) l = sizeof(md) - 1; memcpy(md, mp + 5, l); } snprintf(line, sizeof(line), "{\"cmd\":\"set_mode\",\"mode\":\"%s\"}", md); }
-      else if (strcmp(name, "pid") == 0)        { float pv = 0, iv = 0, dv = 0; char* ip = strstr(rest, "i="); char* dp = strstr(rest, "d="); if (pp2) pv = atof(pp2 + 2); if (ip) iv = atof(ip + 2); if (dp) dv = atof(dp + 2); snprintf(line, sizeof(line), "{\"cmd\":\"pid\",\"p\":%.4f,\"i\":%.4f,\"d\":%.4f}", pv, iv, dv); }
-      else if (strcmp(name, "limit") == 0)      { snprintf(line, sizeof(line), "{\"cmd\":\"limit\",\"voltage\":%.3f}", num); }
-      else                                      snprintf(line, sizeof(line), "{\"cmd\":\"%s\"}", name);
-    } else {
-      strcat(line, "ping\"}");
-    }
-    char resp[160];
+    char line[192];
+    queryToJson(q ? q + 1 : "", line, sizeof(line));
+    char resp[448];
     execCmd(line, resp, sizeof(resp));
-    cli.printf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", (int)strlen(resp), resp);
+    cli.printf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s",
+               (int)strlen(resp), resp);
   } else {
     cli.printf("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s",
                (int)strlen(CONTROL_PAGE), CONTROL_PAGE);
@@ -291,12 +524,8 @@ void execCmd(const char* line, char* resp, size_t respLen) {
       snprintf(resp, respLen, "{\"ok\":true,\"pong\":%lu,\"status\":\"%s\"}",
                (unsigned long)millis(), run_status == 1 ? "ready" : (run_status == 2 ? "uvlo" : "disabled"));
     } else if (strcmp(cmd, "state") == 0) {
-      snprintf(resp, respLen,
-               "{\"ok\":true,\"state\":{\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,\"vq\":%.3f,"
-               "\"status\":\"%s\",\"vin_boot\":%.2f,\"uptime\":%lu,\"foc_ready\":%s,\"core_foc\":%d}}",
-               motor.target, motor.shaft_velocity, motor.shaft_angle, motor.voltage.q,
-               run_status == 1 ? "ready" : (run_status == 2 ? "uvlo" : "disabled"),
-               vin_boot, (unsigned long)(millis() / 1000), foc_ready ? "true" : "false", FOC_CORE);
+      char st[384]; buildStateJson(st, sizeof(st));
+      snprintf(resp, respLen, "{\"ok\":true,\"state\":%s}", st);
     } else if (strcmp(cmd, "enable") == 0) {
       if (foc_ready && run_status == 1) { if (motor.enabled == 0) motor.enable(); snprintf(resp, respLen, "{\"ok\":true}"); }
       else snprintf(resp, respLen, "{\"ok\":false,\"error\":\"not ready (foc_ready=%d status=%u)\"}", foc_ready, run_status);
@@ -341,7 +570,7 @@ void execCmd(const char* line, char* resp, size_t respLen) {
 
 // 薄封装：按通道输出（TCP / 串口）
 void handleCmd(const char* line, WiFiClient& cli, bool viaTcp) {
-  char resp[160];
+  char resp[448];
   execCmd(line, resp, sizeof(resp));
   if (viaTcp) cli.println(resp);
   else        Serial.println(resp);
@@ -458,10 +687,9 @@ void commTask(void* pv) {
     if (client && client.connected() && !client_first && millis() - lastTele >= 100) {
       lastTele = millis();
       client.printf("{\"type\":\"tele\",\"t\":%lu,\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,"
-                    "\"vq\":%.3f,\"status\":\"%s\"}\r\n",
+                    "\"vq\":%.3f,\"en\":%s,\"status\":\"%s\"}\r\n",
                     millis(), motor.target, motor.shaft_velocity, motor.shaft_angle,
-                    motor.voltage.q,
-                    run_status == 1 ? "ready" : (run_status == 2 ? "uvlo" : "disabled"));
+                    motor.voltage.q, motor.enabled ? "true" : "false", runStatusStr());
     }
 
     // ---- USB Commander（SimpleFOCStudio / 串口终端兼容层）----
@@ -496,6 +724,7 @@ void setup() {
 
   // ---- 编码器 ----
   I2Cone.begin(19, 18, 400000UL);
+  sensor.min_elapsed_time = 0;            // CN8 教训：1kHz 任务下防速度估计返回陈旧值
   sensor.init(&I2Cone);
   motor.linkSensor(&sensor);
 
