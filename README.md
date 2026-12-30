@@ -59,8 +59,8 @@
 - **Agent 协议**：TCP:3333 每行一条 JSON（`ping`/`state`/`enable`/`disable`/`set_target`/`set_mode`/`pid`/`limit`），10Hz 遥测流自动推送——文本协议 + 幂等命令 + 状态字段，AI agent 可直接驱动
 - **浏览器控制台**：Edge/Chrome 直接打开 `http://<板子IP>:3333/` 即得仪表盘式控制台（CN13 中文 / EN14 英文）：实际速度/目标/角度/Vq 读数、速度跟踪曲线（canvas，最近 30s，目标虚线+实际实线）、使能/停止/急停（急停=目标归零并关驱动输出）、模式+目标、速度环 PID、电压/速度限幅、命令记录；状态 400ms 轮询、离线提示、手机适配。HTTP 请求识别后即时应答并释放槽位，与 agent 的 TCP JSON 协议互不干扰；4 个连接槽位（浏览器空闲预连接 3 秒无数据即驱逐，agent 槽位长期保持）
 - **状态/遥测字段**：`state` 增加 `enabled`/`mode`/`p`/`i`/`d`/`vlim`/`velmax`；遥测行增加 `en`；HTTP `/cmd?name=..&k=v` 通用查询串→JSON 转换（`pid`/`limit` 等任意字段可经 HTTP 下发）
-- **装机实测**：WiFi STA 入网（192.168.31.x）→ TCP 端到端（`set_target 2` 电机真实旋转、`set_target 0` 稳停、遥测流连续）；HTTP 控制台全链（`/state` 新字段、`pid`/`limit`/`set_mode`、`set_target 1.5` 使能旋转、急停 disable 生效）；三模式实机操控：速度 1.5 rad/s 旋转（角度累计约 2.3 rad/s，速度读数仍有 PID 波动）、角度 +2π 定位误差约 0.01 rad 并保持、力矩 0.5 V 约 13.8 rad/s、急停即停（vq=0/en=false）
-- **已知观察**：速度环 PID 默认 0.05/0.4/0 在 1.5 rad/s 目标下仍明显波动且平均略超调（见修改说明补遗三），角度/力矩模式表现正常
+- **装机实测**：WiFi STA 入网（192.168.31.x）→ TCP 端到端（`set_target 2` 电机真实旋转、`set_target 0` 稳停、遥测流连续）；HTTP 控制台全链（`/state` 新字段、`pid`/`limit`/`set_mode`、`set_target 1.5` 使能旋转、急停 disable 生效）；三模式实机操控：速度 1.5 rad/s 旋转（实际平均≈目标，默认 PID 下速度有可见波动）、角度 +2π 定位误差约 0.01 rad 并保持、力矩 0.5 V 约 13.8 rad/s、急停即停（vq=0/en=false）
+- **速度环 PID 整定（2026-12-30）**：原 0.05/0.4/0 在 1.5 rad/s 实测速度波动 sd≈0.76 rad/s；实机整定为 **0.2 / 4.0 / 0.001**（LPF Tf=0.03 不变，作为默认写入固件）——0.5 rad/s sd≈0.10~0.13、1.5 rad/s sd≈0.20~0.27、6 rad/s sd≈0.23~0.24、20 rad/s sd≈0.07~0.09 全段稳定；6 rad/s 下 Vq 纹波 sd 从 0.38~0.42 降到 0.11；步进 90% 上升 0.1~0.2 s（P≥0.3 或 0.4/5 实测失稳振荡，勿超）；整定过程见修改说明补遗四
 - **WiFi 掉线自动重连**：STA 模式运行期掉线每 15s 重试，FOC 与串口不受影响
 - **硬限制**：GPIO13 属 ADC2，WiFi 开启后无运行期 UVLO（开机测一次）；foc_current 本板不可用，电压力矩为唯一力矩模式
 - **WiFi 凭据本地化**：凭据放本地文件 `wifi_secrets.h`（gitignore 排除，绝不提交）；仓库代码用 `__has_include` 探测——无该文件时以占位符编译并回落 SoftAP

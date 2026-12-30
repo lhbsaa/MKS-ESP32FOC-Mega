@@ -42,7 +42,7 @@
  *    {"cmd":"enable"} / {"cmd":"disable"}    -> {"ok":true}
  *    {"cmd":"set_target","value":5.0}        -> {"ok":true,"target":5.0}
  *    {"cmd":"set_mode","mode":"velocity"}    -> velocity|angle|torque
- *    {"cmd":"pid","p":0.05,"i":0.4,"d":0}    -> {"ok":true}
+ *    {"cmd":"pid","p":0.2,"i":4.0,"d":0.001}   -> {"ok":true}
  *    {"cmd":"limit","voltage":6,"current":0.5,"velocity":40} -> {"ok":true}
  *    state fields: target/vel/angle/vq/enabled/mode/p/i/d/vlim/velmax/
  *                  status/vin_boot/uptime/foc_ready/core_foc
@@ -796,10 +796,11 @@ void setup() {
   motor.torque_controller = TorqueControlType::voltage;
   motor.controller     = MotionControlType::velocity;
 
-  // ---- Velocity PID (2804 gimbal motor tuning, same as CN4) ----
-  motor.PID_velocity.P = 0.05;
-  motor.PID_velocity.I = 0.4;
-  motor.PID_velocity.D = 0;
+  // ---- Velocity PID (bench-tuned 2026-12-30: old 0.05/0.4/0 gave speed ripple sd~0.76 rad/s at
+  //      1.5 rad/s; tuned sd~0.2 rad/s, stable from 0.5 to 20 rad/s; see change notes addendum 4) ----
+  motor.PID_velocity.P = 0.2;
+  motor.PID_velocity.I = 4.0;
+  motor.PID_velocity.D = 0.001;
   motor.LPF_velocity.Tf = 0.03;
   motor.PID_velocity.output_ramp = 300;
   motor.voltage_limit  = 6;               // ★ must stay >= voltage_sensor_align (clamped in init())

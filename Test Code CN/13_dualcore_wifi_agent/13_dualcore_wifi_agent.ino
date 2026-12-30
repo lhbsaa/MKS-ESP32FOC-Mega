@@ -36,7 +36,7 @@
  *    {"cmd":"enable"} / {"cmd":"disable"}    → {"ok":true}
  *    {"cmd":"set_target","value":5.0}        → {"ok":true,"target":5.0}
  *    {"cmd":"set_mode","mode":"velocity"}    → velocity|angle|torque
- *    {"cmd":"pid","p":0.05,"i":0.4,"d":0}    → {"ok":true}
+ *    {"cmd":"pid","p":0.2,"i":4.0,"d":0.001}   → {"ok":true}
  *    {"cmd":"limit","voltage":6,"current":0.5,"velocity":40} → {"ok":true}
  *    state 字段：target/vel/angle/vq/enabled/mode/p/i/d/vlim/velmax/
  *               status/vin_boot/uptime/foc_ready/core_foc
@@ -774,10 +774,11 @@ void setup() {
   motor.torque_controller = TorqueControlType::voltage;
   motor.controller     = MotionControlType::velocity;
 
-  // ---- 速度 PID（2804 云台电机整定值，与 CN4 相同）----
-  motor.PID_velocity.P = 0.05;
-  motor.PID_velocity.I = 0.4;
-  motor.PID_velocity.D = 0;
+  // ---- 速度 PID（2026-12-30 实机整定：原 0.05/0.4/0 在 1.5 rad/s 实测速度波动 sd≈0.76 rad/s；
+  //      整定后 sd≈0.2 rad/s、0.5~20 rad/s 全段稳定；整定过程见修改说明补遗四）----
+  motor.PID_velocity.P = 0.2;
+  motor.PID_velocity.I = 4.0;
+  motor.PID_velocity.D = 0.001;
   motor.LPF_velocity.Tf = 0.03;
   motor.PID_velocity.output_ramp = 300;
   motor.voltage_limit  = 6;               // ★ 必须 ≥ voltage_sensor_align（init() 会钳制）
