@@ -64,8 +64,8 @@ foreach ($sketch in $sketches) {
         if ($content -match "(?m)^\s*motor\.initFOC\(\);") {
             Add-Failure "${relativePath}: initFOC() return value is ignored."
         }
-        if ($content -notmatch "if\s*\(!foc_ready\)") {
-            Add-Failure "${relativePath}: loop must refuse output when FOC calibration is not ready."
+        if ($content -notmatch "if\s*\(!foc_ready\)" -and $content -notmatch "if\s*\(foc_ready\s*&&") {
+            Add-Failure "${relativePath}: loop must refuse output when FOC calibration is not ready (single-core: 'if(!foc_ready)'; dual-core: 'if(foc_ready && ...)' gate in the FOC task)."
         }
     }
 
