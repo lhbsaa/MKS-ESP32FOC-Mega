@@ -28,7 +28,7 @@
  *  【浏览器控制台】Edge/Chrome 打开 http://<板子IP>:3333/
  *    - 首行识别 HTTP：GET / 返回内嵌控制页（读数/速度跟踪曲线/使能/急停/模式/PID/限幅/命令记录）
  *    - GET /state 返回状态 JSON；GET /cmd?name=..&k=v.. 执行命令（通用查询串→JSON）
- *    - 应答后立即关闭连接，不占 agent 槽位；60s 无命令的僵尸连接自动驱逐
+ *    - 4 个连接槽位：应答后立即释放；3s 无数据的浏览器预连接自动驱逐；agent 槽位长期保持
  *
  *  【Agent 命令协议】（TCP:3333，每行一条 JSON，响应为一行 JSON）
  *    {"cmd":"ping"}                          → {"ok":true,"pong":<ms>}
@@ -276,7 +276,7 @@ void queryToJson(const char* q, char* line, size_t n) {
 
 // ---- 浏览器控制台（HTTP GET / 返回；所有操作走 /cmd?name=..&k=v）----
 // 结构：状态读数（速度/目标/角度/Vq）+ 速度跟踪曲线（canvas，最近 30s）+ 运行控制/运动/PID/限幅 + 命令记录
-// 全部内嵌（无外部字体/CDN），离线 SoftAP 环境同样可用；状态轮询 400ms（单客户端槽位即用即还）
+// 全部内嵌（无外部字体/CDN），离线 SoftAP 环境同样可用；状态轮询 400ms（4 槽位即用即还）
 const char CONTROL_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MKS FOC Mega 控制台</title>
 <style>
 :root{--bg:#0d1113;--panel:#151b1e;--line:#273137;--txt:#e8eef2;--dim:#8896a0;--amber:#f5a524;--green:#3ddc97;--red:#ff5252}
@@ -488,7 +488,7 @@ loop();
 </script></body></html>)rawliteral";
 
 // ---- HTTP 应答：GET / 控制页；GET /state 状态；GET /cmd?name=..&value=.. 执行命令 ----
-// 应答后立即关闭连接（HTTP 无状态），防止浏览器占用单客户端槽位
+// 应答后立即关闭连接（HTTP 无状态），防止浏览器占用 agent 槽位
 void execCmd(const char* line, char* resp, size_t respLen);   // 前向声明：实现在下方
 
 void httpServe(const char* path, WiFiClient& cli) {
@@ -577,10 +577,35 @@ void handleCmd(const char* line, WiFiClient& cli, bool viaTcp) {
 }
 
 // ===== 通信任务（核0：WiFi + TCP + 遥测 + USB Commander）==================
+// ---- 多连接槽位 ----
+// 单槽位实测会被浏览器空闲预连接占死（Edge 会保持 2 条 ESTABLISHED 空闲连接，
+// 原 60s 驱逐期间控制台轮询与 agent 全部超时）。改为 MAX_SLOTS 个槽位：
+//   - HTTP 请求：识别后即时应答并立即释放槽位
+//   - 未发送数据的预连接/半开连接：3s 无字节即驱逐（Chrome preconnect 空闲约 10s）
+//   - agent 连接：完成首行握手后长期保持，遥测只推给已握手的 agent 槽位
+#define MAX_SLOTS    4
+#define PRE_IDLE_MS  3000            // 未握手连接空闲驱逐时间 [ms]
+struct ClientSlot {
+  WiFiClient cli;
+  bool active = false;
+  bool first = true;                 // 尚未收到有效命令（未完成 agent 握手）
+  uint32_t lastRx = 0;               // 最近一次收到字节的时刻
+  size_t rlen = 0;
+  char rbuf[192];
+};
+ClientSlot slots[MAX_SLOTS];
 WiFiServer server(TCP_PORT);
-WiFiClient client;
-bool     client_first = true;    // 尚未收到任何有效命令行（用于僵尸连接驱逐）
-uint32_t client_since = 0;       // 本客户端接入时刻
+
+// 关闭槽位：⚠ ESP32 坑：stop() 后 connected() 可能仍短暂返回 true，
+// 必须赋全新对象才能真正释放（装机实证：否则下个连接排队超时）
+void closeSlot(int i) {
+  if (!slots[i].active) return;
+  slots[i].cli.stop();
+  slots[i].cli = WiFiClient();
+  slots[i].active = false;
+  slots[i].rlen = 0;
+}
+
 Commander command = Commander(Serial);
 void doTarget(char* cmd) { command.scalar(&motor.target, cmd); }
 void doLimit(char* cmd)  { command.scalar(&motor.voltage_limit, cmd); }
@@ -619,77 +644,88 @@ void commTask(void* pv) {
   command.add('D', doD,      (char*)"velocity PID D");
 
   uint32_t lastTele = 0;
-  char rbuf[192];
-  size_t rlen = 0;
 
   for (;;) {
-    // ---- TCP 接入（单客户端；HTTP 浏览器请求即时应答并释放槽位）----
-    // ⚠ ESP32 WiFiClient 坑：stop() 后 connected() 仍可能短暂返回 true，
-    //   必须赋全新对象才能真正释放槽位（装机实证：否则下个连接排队超时）
-    if (client && !client.connected()) {
-      client.stop();
-      client = WiFiClient();
-      Serial.println("[NET] 客户端断开");
-    }
-    if (!client) {
-      WiFiClient nv = server.accept();
-      if (nv) {
-        client = nv;
-        client.setNoDelay(true);
-        rlen = 0;
-        client_first = true;
-        client_since = millis();
-        lastTele = millis();          // 遥测节拍重置：防止上一轮的 tele 泄漏进新连接首字节
-        Serial.println("[NET] 客户端接入");
+    // ---- 断开清理 + 接入新连接（占用空槽位，最多 MAX_SLOTS 个）----
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      if (slots[i].active && !slots[i].cli.connected()) {
+        Serial.println("[NET] 客户端断开");
+        closeSlot(i);
       }
-    } else {
-      // ---- 读命令（按行；首行识别 HTTP 浏览器请求）----
-      while (client.available() && rlen < sizeof(rbuf) - 1) {
-        char ch = client.read();
+    }
+    for (;;) {
+      int free_i = -1;
+      for (int i = 0; i < MAX_SLOTS; i++) if (!slots[i].active) { free_i = i; break; }
+      if (free_i < 0) break;
+      WiFiClient nv = server.accept();
+      if (!nv) break;
+      ClientSlot& s = slots[free_i];
+      s.cli = nv;
+      s.cli.setNoDelay(true);
+      s.active = true;
+      s.first = true;
+      s.lastRx = millis();
+      s.rlen = 0;
+      lastTele = millis();            // 遥测节拍重置：防止上一轮的 tele 泄漏进新连接首字节
+      Serial.println("[NET] 客户端接入");
+    }
+
+    // ---- 各槽位读命令（按行；首行识别 HTTP 浏览器请求）----
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      ClientSlot& s = slots[i];
+      if (!s.active) continue;
+      while (s.cli.available() && s.rlen < sizeof(s.rbuf) - 1) {
+        char ch = s.cli.read();
+        s.lastRx = millis();
         if (ch == '\n' || ch == '\r') {
-          if (rlen > 0) {
-            rbuf[rlen] = 0;
-            if (client_first && (strncmp(rbuf, "GET ", 4) == 0 || strncmp(rbuf, "POST ", 5) == 0)) {
-              // 浏览器/HTTP 客户端：应答（控制页或 JSON）后立即关闭，不占 agent 槽位
+          if (s.rlen > 0) {
+            s.rbuf[s.rlen] = 0;
+            if (s.first && (strncmp(s.rbuf, "GET ", 4) == 0 || strncmp(s.rbuf, "POST ", 5) == 0)) {
+              // 浏览器/HTTP 客户端：应答（控制页或 JSON）后立即关闭，释放槽位
               char path[96] = "/";
-              char* sp = strchr(rbuf, ' ');
+              char* sp = strchr(s.rbuf, ' ');
               if (sp) { char* sp2 = strchr(sp + 1, ' '); size_t l = sp2 ? (size_t)(sp2 - sp - 1) : strlen(sp + 1); if (l >= sizeof(path)) l = sizeof(path) - 1; memcpy(path, sp + 1, l); path[l] = 0; }
-              httpServe(path, client);
-              client.flush();
-              client.stop();
-              client = WiFiClient();   // 关键：全新对象，彻底释放槽位
-              rlen = 0;
+              httpServe(path, s.cli);
+              s.cli.flush();
+              closeSlot(i);
               break;
             }
-            if (client_first) {
-              client.printf("{\"ok\":true,\"hello\":\"MKS-FOC-Mega\",\"status\":\"%s\"}\r\n",
-                            run_status == 1 ? "ready" : (run_status == 2 ? "uvlo" : "disabled"));
+            if (s.first) {
+              s.cli.printf("{\"ok\":true,\"hello\":\"MKS-FOC-Mega\",\"status\":\"%s\"}\r\n", runStatusStr());
               Serial.println("[NET] agent 已连接");
-              client_first = false;
+              s.first = false;
+              lastTele = millis();    // 握手后才起遥测节拍
             }
-            handleCmd(rbuf, client, true);
-            rlen = 0;
+            handleCmd(s.rbuf, s.cli, true);
+            s.rlen = 0;
           }
         } else {
-          rbuf[rlen++] = ch;
+          s.rbuf[s.rlen++] = ch;
         }
       }
-      if (rlen >= sizeof(rbuf) - 1) rlen = 0;   // 溢出保护
-      // ---- 僵尸连接驱逐：60 秒内一行有效命令都没有（浏览器预连/半开连接）----
-      if (client_first && millis() - client_since > 60000) {
-        client.stop();
-        client = WiFiClient();
-        Serial.println("[NET] 僵尸连接已驱逐（60s 无命令）");
+      if (!s.active) continue;
+      if (s.rlen >= sizeof(s.rbuf) - 1) s.rlen = 0;   // 溢出保护
+      // ---- 未握手连接空闲驱逐：浏览器 preconnect / 半开连接 3s 无数据即释放 ----
+      if (s.first && millis() - s.lastRx > PRE_IDLE_MS) {
+        Serial.println("[NET] 空闲连接已驱逐（3s 无命令）");
+        closeSlot(i);
       }
     }
 
-    // ---- 10Hz 遥测流（仅在完成首行握手后推送，避免污染新连接）----
-    if (client && client.connected() && !client_first && millis() - lastTele >= 100) {
+    // ---- 10Hz 遥测流（只推给完成首行握手的 agent 槽位，避免污染新连接）----
+    if (millis() - lastTele >= 100) {
       lastTele = millis();
-      client.printf("{\"type\":\"tele\",\"t\":%lu,\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,"
-                    "\"vq\":%.3f,\"en\":%s,\"status\":\"%s\"}\r\n",
-                    millis(), motor.target, motor.shaft_velocity, motor.shaft_angle,
-                    motor.voltage.q, motor.enabled ? "true" : "false", runStatusStr());
+      for (int i = 0; i < MAX_SLOTS; i++) {
+        ClientSlot& s = slots[i];
+        if (s.active && !s.first && s.cli.connected()) {
+          if (s.cli.printf("{\"type\":\"tele\",\"t\":%lu,\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,"
+                           "\"vq\":%.3f,\"en\":%s,\"status\":\"%s\"}\r\n",
+                           millis(), motor.target, motor.shaft_velocity, motor.shaft_angle,
+                           motor.voltage.q, motor.enabled ? "true" : "false", runStatusStr()) <= 0) {
+            closeSlot(i);
+          }
+        }
+      }
     }
 
     // ---- USB Commander（SimpleFOCStudio / 串口终端兼容层）----
@@ -724,7 +760,7 @@ void setup() {
 
   // ---- 编码器 ----
   I2Cone.begin(19, 18, 400000UL);
-  sensor.min_elapsed_time = 0;            // CN8 教训：1kHz 任务下防速度估计返回陈旧值
+  sensor.min_elapsed_time = 0.005f;       // 速度 5ms 窗口更新：AS5600 为 12 位（1 LSB/ms≈1.5 rad/s 量化噪声），200Hz 更新对速度环足够
   sensor.init(&I2Cone);
   motor.linkSensor(&sensor);
 

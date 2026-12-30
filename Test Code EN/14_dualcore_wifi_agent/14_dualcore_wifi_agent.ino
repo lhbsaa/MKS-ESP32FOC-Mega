@@ -33,8 +33,8 @@
  *      (readouts / speed-tracking chart / enable / e-stop / mode / PID / limits / log)
  *    - GET /state returns the state JSON; GET /cmd?name=..&k=v.. runs a command
  *      (generic query string -> JSON command line)
- *    - Each HTTP reply closes immediately so the agent slot is never held;
- *      connections with no command for 60 s are evicted
+ *    - 4 connection slots: replies release their slot immediately; browser
+ *      preconnect sockets idle for 3 s are evicted; agent slots persist
  *
  *  Agent command protocol (TCP:3333, one JSON per line, one JSON reply per line)
  *    {"cmd":"ping"}                          -> {"ok":true,"pong":<ms>}
@@ -294,7 +294,7 @@ void queryToJson(const char* q, char* line, size_t n) {
 // Layout: readouts (speed/target/angle/Vq) + speed tracking chart (canvas, last 30 s)
 //         + run control / motion / PID / limits + command log.
 // Fully embedded (no external fonts/CDN) so it also works on the offline SoftAP.
-// State polling 400 ms (single-client slot is used and released immediately).
+// State polling 400 ms (4 slots, each used and released immediately).
 const char CONTROL_PAGE[] PROGMEM = R"rawliteral(<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MKS FOC Mega Console</title>
 <style>
 :root{--bg:#0d1113;--panel:#151b1e;--line:#273137;--txt:#e8eef2;--dim:#8896a0;--amber:#f5a524;--green:#3ddc97;--red:#ff5252}
@@ -507,7 +507,7 @@ loop();
 
 // ---- HTTP reply: GET / console page; GET /state status; GET /cmd?name=..&k=v command ----
 // Every reply closes the connection right away (HTTP is stateless) so browsers
-// never hold the single-client agent slot.
+// never hold the agent slot.
 void execCmd(const char* line, char* resp, size_t respLen);   // forward declaration: defined below
 
 void httpServe(const char* path, WiFiClient& cli) {
@@ -596,10 +596,38 @@ void handleCmd(const char* line, WiFiClient& cli, bool viaTcp) {
 }
 
 // ===== Comm task (core 0: WiFi + TCP + telemetry + USB Commander) ==========
+// ---- Multi-connection slots ----
+// A single slot gets starved by browser idle preconnects (Edge keeps 2 ESTABLISHED
+// idle sockets; during the old 60 s eviction window both console polling and the
+// agent time out). MAX_SLOTS slots instead:
+//   - HTTP requests: answered and slot released immediately
+//   - preconnect / half-open sockets with no bytes: evicted after 3 s idle
+//   - agent connections: kept after the first-line handshake; telemetry only
+//     goes to handshaken agent slots
+#define MAX_SLOTS    4
+#define PRE_IDLE_MS  3000            // idle eviction for un-handshaken sockets [ms]
+struct ClientSlot {
+  WiFiClient cli;
+  bool active = false;
+  bool first = true;                 // no valid command yet (agent handshake pending)
+  uint32_t lastRx = 0;               // timestamp of the last received byte
+  size_t rlen = 0;
+  char rbuf[192];
+};
+ClientSlot slots[MAX_SLOTS];
 WiFiServer server(TCP_PORT);
-WiFiClient client;
-bool     client_first = true;    // no valid command line received yet (zombie eviction)
-uint32_t client_since = 0;       // accept timestamp of the current client
+
+// Close a slot: ⚠ ESP32 pitfall: after stop(), connected() may still return true
+// briefly; assign a fresh object to really free the slot (otherwise the next
+// connection queues and times out).
+void closeSlot(int i) {
+  if (!slots[i].active) return;
+  slots[i].cli.stop();
+  slots[i].cli = WiFiClient();
+  slots[i].active = false;
+  slots[i].rlen = 0;
+}
+
 Commander command = Commander(Serial);
 void doTarget(char* cmd) { command.scalar(&motor.target, cmd); }
 void doLimit(char* cmd)  { command.scalar(&motor.voltage_limit, cmd); }
@@ -638,77 +666,88 @@ void commTask(void* pv) {
   command.add('D', doD,      (char*)"velocity PID D");
 
   uint32_t lastTele = 0;
-  char rbuf[192];
-  size_t rlen = 0;
 
   for (;;) {
-    // ---- TCP accept (single client; HTTP browser requests answered and slot released) ----
-    // ⚠ ESP32 WiFiClient pitfall: after stop(), connected() may still return true briefly;
-    //   assign a fresh object to really free the slot (bench-proven: otherwise the next
-    //   connection queues and times out).
-    if (client && !client.connected()) {
-      client.stop();
-      client = WiFiClient();
-      Serial.println("[NET] client disconnected");
-    }
-    if (!client) {
-      WiFiClient nv = server.accept();
-      if (nv) {
-        client = nv;
-        client.setNoDelay(true);
-        rlen = 0;
-        client_first = true;
-        client_since = millis();
-        lastTele = millis();          // reset telemetry tick: keeps the previous tele line out of the fresh connection
-        Serial.println("[NET] client connected");
+    // ---- disconnect cleanup + accept new connections into free slots (up to MAX_SLOTS) ----
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      if (slots[i].active && !slots[i].cli.connected()) {
+        Serial.println("[NET] client disconnected");
+        closeSlot(i);
       }
-    } else {
-      // ---- read commands (line based; first line sniffed for HTTP browser requests) ----
-      while (client.available() && rlen < sizeof(rbuf) - 1) {
-        char ch = client.read();
+    }
+    for (;;) {
+      int free_i = -1;
+      for (int i = 0; i < MAX_SLOTS; i++) if (!slots[i].active) { free_i = i; break; }
+      if (free_i < 0) break;
+      WiFiClient nv = server.accept();
+      if (!nv) break;
+      ClientSlot& s = slots[free_i];
+      s.cli = nv;
+      s.cli.setNoDelay(true);
+      s.active = true;
+      s.first = true;
+      s.lastRx = millis();
+      s.rlen = 0;
+      lastTele = millis();            // reset telemetry tick: keeps the previous tele line out of the fresh connection
+      Serial.println("[NET] client connected");
+    }
+
+    // ---- read commands per slot (line based; first line sniffed for HTTP browser requests) ----
+    for (int i = 0; i < MAX_SLOTS; i++) {
+      ClientSlot& s = slots[i];
+      if (!s.active) continue;
+      while (s.cli.available() && s.rlen < sizeof(s.rbuf) - 1) {
+        char ch = s.cli.read();
+        s.lastRx = millis();
         if (ch == '\n' || ch == '\r') {
-          if (rlen > 0) {
-            rbuf[rlen] = 0;
-            if (client_first && (strncmp(rbuf, "GET ", 4) == 0 || strncmp(rbuf, "POST ", 5) == 0)) {
-              // Browser/HTTP client: reply (console page or JSON) then close right away, never holding the agent slot
+          if (s.rlen > 0) {
+            s.rbuf[s.rlen] = 0;
+            if (s.first && (strncmp(s.rbuf, "GET ", 4) == 0 || strncmp(s.rbuf, "POST ", 5) == 0)) {
+              // Browser/HTTP client: reply (console page or JSON) then close right away, freeing the slot
               char path[96] = "/";
-              char* sp = strchr(rbuf, ' ');
+              char* sp = strchr(s.rbuf, ' ');
               if (sp) { char* sp2 = strchr(sp + 1, ' '); size_t l = sp2 ? (size_t)(sp2 - sp - 1) : strlen(sp + 1); if (l >= sizeof(path)) l = sizeof(path) - 1; memcpy(path, sp + 1, l); path[l] = 0; }
-              httpServe(path, client);
-              client.flush();
-              client.stop();
-              client = WiFiClient();   // key: fresh object, frees the slot completely
-              rlen = 0;
+              httpServe(path, s.cli);
+              s.cli.flush();
+              closeSlot(i);
               break;
             }
-            if (client_first) {
-              client.printf("{\"ok\":true,\"hello\":\"MKS-FOC-Mega\",\"status\":\"%s\"}\r\n", runStatusStr());
+            if (s.first) {
+              s.cli.printf("{\"ok\":true,\"hello\":\"MKS-FOC-Mega\",\"status\":\"%s\"}\r\n", runStatusStr());
               Serial.println("[NET] agent connected");
-              client_first = false;
+              s.first = false;
+              lastTele = millis();    // telemetry tick starts only after the handshake
             }
-            handleCmd(rbuf, client, true);
-            rlen = 0;
+            handleCmd(s.rbuf, s.cli, true);
+            s.rlen = 0;
           }
         } else {
-          rbuf[rlen++] = ch;
+          s.rbuf[s.rlen++] = ch;
         }
       }
-      if (rlen >= sizeof(rbuf) - 1) rlen = 0;   // overflow guard
-      // ---- zombie eviction: no valid command line for 60 s (browser preconnect / half-open socket) ----
-      if (client_first && millis() - client_since > 60000) {
-        client.stop();
-        client = WiFiClient();
-        Serial.println("[NET] zombie connection evicted (60s without command)");
+      if (!s.active) continue;
+      if (s.rlen >= sizeof(s.rbuf) - 1) s.rlen = 0;   // overflow guard
+      // ---- evict un-handshaken idle sockets: browser preconnect / half-open, 3 s without data ----
+      if (s.first && millis() - s.lastRx > PRE_IDLE_MS) {
+        Serial.println("[NET] idle connection evicted (3s without command)");
+        closeSlot(i);
       }
     }
 
-    // ---- 10 Hz telemetry stream (pushed only after the first-line handshake, so it never pollutes a fresh connection) ----
-    if (client && client.connected() && !client_first && millis() - lastTele >= 100) {
+    // ---- 10 Hz telemetry stream (only to handshaken agent slots, so it never pollutes a fresh connection) ----
+    if (millis() - lastTele >= 100) {
       lastTele = millis();
-      client.printf("{\"type\":\"tele\",\"t\":%lu,\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,"
-                    "\"vq\":%.3f,\"en\":%s,\"status\":\"%s\"}\r\n",
-                    millis(), motor.target, motor.shaft_velocity, motor.shaft_angle,
-                    motor.voltage.q, motor.enabled ? "true" : "false", runStatusStr());
+      for (int i = 0; i < MAX_SLOTS; i++) {
+        ClientSlot& s = slots[i];
+        if (s.active && !s.first && s.cli.connected()) {
+          if (s.cli.printf("{\"type\":\"tele\",\"t\":%lu,\"target\":%.3f,\"vel\":%.3f,\"angle\":%.3f,"
+                           "\"vq\":%.3f,\"en\":%s,\"status\":\"%s\"}\r\n",
+                           millis(), motor.target, motor.shaft_velocity, motor.shaft_angle,
+                           motor.voltage.q, motor.enabled ? "true" : "false", runStatusStr()) <= 0) {
+            closeSlot(i);
+          }
+        }
+      }
     }
 
     // ---- USB Commander (SimpleFOCStudio / serial terminal layer) ----
@@ -743,7 +782,7 @@ void setup() {
 
   // ---- Encoder ----
   I2Cone.begin(19, 18, 400000UL);
-  sensor.min_elapsed_time = 0;            // CN8 lesson: avoid stale velocity estimates at 1 kHz
+  sensor.min_elapsed_time = 0.005f;       // velocity window 5 ms: AS5600 is 12-bit (1 LSB/ms ~ 1.5 rad/s quantization noise); 200 Hz updates are plenty for the velocity loop
   sensor.init(&I2Cone);
   motor.linkSensor(&sensor);
 
