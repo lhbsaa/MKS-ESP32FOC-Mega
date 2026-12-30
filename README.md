@@ -57,9 +57,11 @@
 
 - **架构**：核1 = FOC 任务（1kHz 固定节拍，FilteredAS5600 + 电压力矩，与 WiFi 协议栈完全隔离）；核0 = 通信任务（WiFi STA→SoftAP 兜底、TCP:3333、USB Commander 兼容层）
 - **Agent 协议**：TCP:3333 每行一条 JSON（`ping`/`state`/`enable`/`disable`/`set_target`/`set_mode`/`pid`/`limit`），10Hz 遥测流自动推送——文本协议 + 幂等命令 + 状态字段，AI agent 可直接驱动
+- **浏览器控制页**：Edge/Chrome 直接打开 `http://<板子IP>:3333/` 即得控制面板（使能/禁用/急停/目标/模式/PID，状态 500ms 自动刷新）——HTTP 请求识别后即时应答并释放槽位，与 agent 的 TCP JSON 协议互不干扰；60 秒无命令的僵尸连接自动驱逐
 - **装机实测**：WiFi STA 入网（192.168.31.x）→ TCP 端到端（`set_target 2` 电机真实旋转、`set_target 0` 稳停、遥测流连续）
+- **WiFi 掉线自动重连**：STA 模式运行期掉线每 15s 重试，FOC 与串口不受影响
 - **硬限制**：GPIO13 属 ADC2，WiFi 开启后无运行期 UVLO（开机测一次）；foc_current 本板不可用，电压力矩为唯一力矩模式
-- ⚠ **WiFi 凭据不入库**：仓库中为占位符，烧录前本地修改
+- **WiFi 凭据本地化**：凭据放本地文件 `wifi_secrets.h`（gitignore 排除，绝不提交）；仓库代码用 `__has_include` 探测——无该文件时以占位符编译并回落 SoftAP
 
 运行仓库检查：
 

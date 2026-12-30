@@ -74,8 +74,14 @@
 #include <WiFi.h>
 
 // ===== WiFi config (edit before flashing) ==================================
-#define WIFI_SSID     "your-ssid"        // <- your router SSID (never commit real values)
-#define WIFI_PASS     "your-pass"        // <- your password (never commit real values)
+// WiFi 凭据：本地文件 wifi_secrets.h（gitignore 排除，绝不提交）。
+// 不存在时用占位符编译——连接失败会自动回落 SoftAP
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#else
+#define WIFI_SSID     "your-ssid"
+#define WIFI_PASS     "your-pass"
+#endif
 #define WIFI_TIMEOUT  15000              // STA connect timeout [ms], then SoftAP fallback
 #define SOFTAP_SSID   "MKS-FOC-Mega"     // fallback AP (open)
 #define TCP_PORT      3333
@@ -311,7 +317,7 @@ void commTask(void* pv) {
     // ---- TCP accept (single client) ----
     if (!client || !client.connected()) {
       if (client) client.stop();
-      WiFiClient nv = server.available();
+      WiFiClient nv = server.accept();
       if (nv) {
         client = nv;
         client.setNoDelay(true);
